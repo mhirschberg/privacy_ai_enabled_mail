@@ -1,4 +1,4 @@
-# 📬 Mail Assistant
+# 📬 SII: Smart IMAP Inbox
 
 A **local, privacy-first AI email assistant** that reads your inbox, classifies emails, extracts action items, and surfaces them in a smart dashboard — all running entirely on your machine using [Ollama](https://ollama.com).
 
@@ -28,7 +28,7 @@ Each incoming email goes through a **three-pass AI pipeline**:
 
 ## Processing Priority
 
-The assistant always processes **newest emails first**. This ensures that today's urgent requests appear at the top of your dashboard immediately, even if it's still working through a backlog of older messages.
+The assistant always processes **newest emails first**. To ensure efficiency, it uses a dynamic search range based on your configured `Fetch Limit` to identify candidates for analysis without scanning your entire history. This ensures that today's urgent requests appear at the top of your dashboard immediately.
 
 ---
 
@@ -126,8 +126,8 @@ mail/
 ├── index.js              # Express server + Socket.IO + API routes
 ├── db.js                 # SQLite schema & initialization
 ├── services/
-│   ├── ai-pipeline.js    # Two-pass AI analysis (triage + extraction)
-│   └── mail-service.js   # IMAP connection, sync, and IDLE listener
+│   ├── ai-pipeline.js    # Three-pass AI analysis (translation + triage + extraction)
+│   └── mail-service.js   # IMAP connection, hardened sync, and IDLE listener
 ├── routes/
 │   └── config.js         # Config read/write API
 └── client/               # React + Vite frontend

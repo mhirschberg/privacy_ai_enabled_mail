@@ -197,7 +197,17 @@ Respond ONLY in this exact JSON format:
             stream: false
         });
 
-        const result = JSON.parse(extractResponse.response);
+        let result;
+        try {
+            result = JSON.parse(extractResponse.response);
+        } catch (e) {
+            console.error(`❌ Failed to parse JSON from Pass 2 response:`, e.message);
+            console.log('Raw response:', extractResponse.response);
+            // Fallback to a failure state instead of crashing
+            result = { isActionable: false, summary: "Analysis failed to produce valid JSON.", actionItems: [] };
+        }
+
+        const isActionable = (result.isActionable && result.actionItems && result.actionItems.length > 0) ? 1 : 0;
 
         // Save to DB with UPSERT
         db.prepare(`
@@ -211,12 +221,15 @@ Respond ONLY in this exact JSON format:
             cleanText.substring(0, 1000),
             (emailData.received_at ? (typeof emailData.received_at === 'string' ? emailData.received_at : emailData.received_at.toISOString()) : new Date().toISOString()),
             result.summary,
-            result.isActionable ? 1 : 0
+            isActionable
         );
 
         const emailId = db.prepare('SELECT id FROM emails WHERE message_id = ?').get(emailData.message_id)?.id;
 
-        if (result.isActionable && result.actionItems && result.actionItems.length > 0) {
+        // Clear existing tasks if any (for re-analysis)
+        db.prepare('DELETE FROM tasks WHERE email_id = ?').run(emailId);
+
+        if (isActionable === 1 && result.actionItems && result.actionItems.length > 0) {
             const insertTask = db.prepare(`INSERT INTO tasks (email_id, description, urgency, context) VALUES (?, ?, ?, ?)`);
             db.transaction((tasks) => {
                 for (const t of tasks) insertTask.run(emailId, t.description, t.urgency, t.context);

@@ -69,7 +69,16 @@ export async function startMailService(io) {
 
     try {
         await client.connect();
-        console.log(`✅ IMAP Connected as ${config.imap_user}`);
+        
+        // Handle unexpected socket closures/timeouts
+        client.on('error', err => {
+            console.error('🔥 IMAP Client Error:', err.message);
+            // Don't throw, just log and let the next sync attempt reconnection
+        });
+
+        // Must select a mailbox to be fully "connected" for fetch
+        await client.mailboxOpen('INBOX');
+        console.log(`✅ IMAP Connected and INBOX selected as ${config.imap_user}`);
 
         // Initial sync
         const initialLimit = parseInt(config.fetch_limit, 10) || 10;
@@ -94,29 +103,37 @@ export async function startMailService(io) {
             await syncEmails(activeIo, 5, { maxAgeDays: 7 }); // Only process emails from the last week
         });
 
+        return true; // Success
     } catch (err) {
         console.error('❌ IMAP Connection Error:', err.message);
-        activeIo.emit('email_error', { message: `IMAP Error: ${err.message}` });
-        client = null; // Important: Clear client so retry can happen
+        if (activeIo) activeIo.emit('email_error', { message: `IMAP Error: ${err.message}` });
+        
+        // Cleanup if failed
+        if (client) {
+            try { await client.logout(); } catch {}
+            client = null;
+        }
+        return false; // Failed
     }
 }
 
 export async function triggerManualSync(io) {
     if (io) currentIo = io;
     
-    // If not connected, try to start
-    if (!client) {
-        console.log('🔌 Client not initialized, attempting to start mail service...');
-        await startMailService(currentIo);
-    }
-    
-    if (!client) {
-        throw new Error('IMAP connection could not be established. Check settings.');
+    // If not connected, attempt connection
+    if (!client || !client.mailbox) {
+        console.log('🔌 IMAP client or mailbox not ready, attempting to restart/open...');
+        const success = await startMailService(currentIo);
+        if (!success) {
+            throw new Error('IMAP connection could not be established. Check settings.');
+        }
+        // startMailService already triggers an initial sync, so we can return here
+        return "Sync started with reconnection";
     }
 
+    console.log('🔄 Manual sync triggered');
     const configLimit = db.prepare("SELECT value FROM config WHERE key = 'fetch_limit'").get()?.value;
     const limit = parseInt(configLimit, 10) || 50;
-    console.log(`🔄 Manual sync triggered (limit: ${limit})`);
     return await syncEmails(currentIo, limit);
 }
 
@@ -129,8 +146,32 @@ async function syncEmails(io, limit = 5, options = {}) {
     const { maxAgeDays } = options;
     const cutoffDate = maxAgeDays ? new Date(Date.now() - maxAgeDays * 24 * 60 * 60 * 1000) : null;
 
+    if (!client || !client.mailbox) {
+        console.error('IMAP client or mailbox not ready, skipping sync');
+        return 0;
+    }
+
+    // Ensure mailbox is still open
+    if (!client.mailbox) {
+        console.log('📬 Mailbox closed, attempting to re-open INBOX...');
+        try {
+            await client.mailboxOpen('INBOX');
+        } catch (e) {
+            console.error('❌ Failed to re-open INBOX:', e.message);
+            return 0;
+        }
+    }
+
     // Acquire lock for sync operation
-    const lock = await client.getMailboxLock('INBOX');
+    let lock;
+    try {
+        lock = await client.getMailboxLock('INBOX');
+    } catch (e) {
+        console.error('❌ Failed to acquire mailbox lock:', e.message);
+        // If lock fails, the connection might be stale
+        return 0;
+    }
+
     try {
         // Fetch filters
         const filterRows = db.prepare("SELECT key, value FROM config WHERE key IN ('ignore_senders', 'ignore_subjects')").all();
@@ -148,9 +189,10 @@ async function syncEmails(io, limit = 5, options = {}) {
             return 0;
         }
 
-        const startSeq = Math.max(1, totalMessages - 500 + 1);
+        const searchRange = Math.min(totalMessages, limit * 5); // Fetch at most 5x the limit
+        const startSeq = Math.max(1, totalMessages - searchRange + 1);
 
-        console.log(`📥 Fetching headers for sequences ${startSeq}:* to apply filters...`);
+        console.log(`📥 [${new Date().toISOString()}] Syncing: total=${totalMessages}, range=${startSeq}:* (Limit: ${limit}, SearchRange: ${searchRange})`);
 
         // Phase 1: Fetch only headers (envelope) to filter locally without downloading full bodies
         const candidateUids = [];
@@ -160,6 +202,8 @@ async function syncEmails(io, limit = 5, options = {}) {
             const sender = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'Unknown';
             const subject = msg.envelope?.subject || 'No Subject';
             const date = msg.envelope?.date;
+
+            console.log(`🔍 Checking [UID:${msg.uid}] [SEQ:${msg.seq}] ${subject}`);
 
             // Apply age filter (only for IDLE-triggered syncs)
             if (cutoffDate && date && new Date(date) < cutoffDate) {
@@ -183,19 +227,28 @@ async function syncEmails(io, limit = 5, options = {}) {
                 continue;
             }
 
+            // Check if already processed (non-ignored)
+            const existing = db.prepare('SELECT id FROM emails WHERE message_id = ? AND summary != ?').get(msg.uid.toString(), 'Ignored by filter');
+            if (existing) {
+                console.log(`✓ Already processed: ${msg.uid}`);
+                continue;
+            }
+
             candidateUids.push(msg.uid);
         }
 
         if (ignoredCount > 0) io.emit('inbox_updated');
 
+        console.log(`📍 Found ${candidateUids.length} candidates for processing: ${candidateUids.join(',')}`);
+
         if (candidateUids.length === 0) {
-            console.log('📬 No messages passed the ignore filters.');
+            console.log('📬 No new unprocessed messages found.');
             return 0;
         }
 
         // Take only the latest 'limit' UIDs
-        const recentUids = candidateUids.slice(-limit).reverse();
-        console.log(`📥 Downloading full bodies for ${recentUids.length} messages...`);
+        const recentUids = candidateUids.slice(-limit); // Already in chronological order, take last 'limit'
+        console.log(`📥 Sync Limit is ${limit}. Selecting: ${recentUids.join(',')}`);
 
         // Phase 2: Fetch full bodies only for the filtered list
         const messages = [];
@@ -203,33 +256,35 @@ async function syncEmails(io, limit = 5, options = {}) {
             messages.push(msg);
         }
 
-        let processedCount = 0;
+        // Collect all email data first
+        const emailsToProcess = [];
         for (const uid of recentUids) {
             const msg = messages.find(m => m.uid === uid);
             if (!msg) continue;
 
-            // Check if already processed
-            const existing = db.prepare('SELECT id FROM emails WHERE message_id = ? AND summary != ?').get(msg.uid.toString(), 'Ignored by filter');
-            if (existing) continue;
-
             const parsed = await simpleParser(msg.source);
-            const sender = parsed.from?.text || 'Unknown';
-            const subject = parsed.subject || 'No Subject';
-
-            const emailData = {
+            emailsToProcess.push({
                 message_id: msg.uid.toString(),
-                sender: sender,
-                subject: subject,
-                body_text: parsed.text || '', // raw text
-                html: parsed.html || '',      // raw html
+                sender: parsed.from?.text || 'Unknown',
+                subject: parsed.subject || 'No Subject',
+                body_text: parsed.text || '',
+                html: parsed.html || '',
                 received_at: parsed.date || new Date()
-            };
+            });
+        }
 
-            // Send to AI Pipeline
+        // Release lock as soon as possible
+        lock.release();
+        lock = null;
+
+        // Phase 3: AI Processing (without holding the lock)
+        let processedCount = 0;
+        for (const emailData of emailsToProcess) {
             io.emit('ai_processing_started', { subject: emailData.subject });
             await processEmailWithAI(emailData, io);
             processedCount++;
         }
+
         console.log(`✅ Sync complete. ${processedCount} processed, ${ignoredCount} ignored.`);
         io.emit('sync_complete', { processed: processedCount, ignored: ignoredCount });
         return processedCount;
@@ -237,6 +292,6 @@ async function syncEmails(io, limit = 5, options = {}) {
         console.error('Error during email sync:', err);
         return 0;
     } finally {
-        lock.release();
+        if (lock) lock.release();
     }
 }
