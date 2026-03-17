@@ -40,7 +40,7 @@ import { startMailService, triggerManualSync } from './services/mail-service.js'
 
 app.get('/api/emails', (req, res) => {
     try {
-        const rows = db.prepare('SELECT id, sender, subject, summary, body_text, is_actionable, received_at FROM emails ORDER BY received_at DESC LIMIT 50').all();
+        const rows = db.prepare("SELECT id, sender, subject, summary, body_text, is_actionable, received_at FROM emails WHERE summary != 'Ignored by filter' ORDER BY received_at DESC LIMIT 50").all();
         res.json(rows);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -130,7 +130,7 @@ io.on('connection', (socket) => {
     });
 });
 
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || 3300;
 server.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
     startMailService(io);

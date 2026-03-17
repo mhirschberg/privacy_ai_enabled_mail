@@ -49,7 +49,7 @@ const initDb = () => {
     const defaultConfigs = [
         { key: 'roles', value: '[]' },
         { key: 'keywords', value: '[]' },
-        { key: 'llm_model', value: 'llama3:latest' },
+        { key: 'llm_model', value: 'llama3.1:8b' },
         { key: 'imap_host', value: '' },
         { key: 'imap_port', value: '993' },
         { key: 'imap_tls', value: 'true' },
@@ -59,7 +59,7 @@ const initDb = () => {
         { key: 'ignore_senders', value: '[]' },
         { key: 'ignore_subjects', value: '[]' },
         { key: 'user_name', value: '' },
-        { key: 'triage_model', value: '' }
+        { key: 'triage_model', value: 'llama3.2:latest' }
     ];
 
     const insertConfig = db.prepare('INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)');

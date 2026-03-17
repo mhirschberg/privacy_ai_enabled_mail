@@ -24,9 +24,68 @@ export async function processEmailWithAI(emailData, io) {
         const userNames = userName.split(',').map(n => n.trim()).filter(Boolean);
 
         // Clean HTML
-        const cleanText = emailData.html
+        let cleanText = emailData.html
             ? convert(emailData.html, { wordwrap: 130 })
             : emailData.body_text;
+
+        // ─────────────────────────────────────────────
+        // PASS 0 — Translation (if not English)
+        // ─────────────────────────────────────────────
+        const translationPrompt = `Analyze the language of the following email.
+If the email is primarily in English, respond ONLY with this exact JSON:
+{
+  "isEnglish": true
+}
+
+If the email is in any language other than English (e.g., French, German, Spanish, etc.), translate BOTH the subject and the body into English and respond ONLY with this exact JSON:
+{
+  "isEnglish": false,
+  "subject": "<translated subject>",
+  "body": "<translated body>"
+}
+
+Email Subject: ${emailData.subject}
+---
+${cleanText.substring(0, 2500)}
+---`;
+
+        try {
+            console.log(`🌍 Pass 0 — Checking language and translating using ${triageModel}...`);
+            const translationResponse = await ollama.generate({
+                model: triageModel,
+                prompt: translationPrompt,
+                format: 'json',
+                stream: false
+            });
+            
+            const transJSON = JSON.parse(translationResponse.response);
+            if (transJSON && transJSON.isEnglish === false && transJSON.subject && transJSON.body) {
+                console.log(`🔤 Translated email to English using ${triageModel}.`);
+                emailData.subject = transJSON.subject;
+                cleanText = transJSON.body;
+            } else {
+                console.log(`🇬🇧 Email is already English (or Pass 0 skipped).`);
+            }
+        } catch (e) {
+            console.error(`Translation pass failed with ${triageModel}, falling back to ${model}:`, e.message);
+            if (e.message.includes('not found') && triageModel !== model) {
+                 try {
+                    const fallbackResponse = await ollama.generate({
+                        model: model,
+                        prompt: translationPrompt,
+                        format: 'json',
+                        stream: false
+                    });
+                    const fbJSON = JSON.parse(fallbackResponse.response);
+                    if (fbJSON && fbJSON.isEnglish === false && fbJSON.subject && fbJSON.body) {
+                        emailData.subject = fbJSON.subject;
+                        cleanText = fbJSON.body;
+                    }
+                 } catch (e2) {
+                    console.error('Final translation fallback failed:', e2.message);
+                 }
+            }
+        }
 
         // Check if any of the user's names are directly mentioned
         const userMentioned = userNames.length > 0 && userNames.some(n => cleanText.toLowerCase().includes(n.toLowerCase()));
@@ -34,20 +93,27 @@ export async function processEmailWithAI(emailData, io) {
         // ─────────────────────────────────────────────
         // PASS 1 — Triage Router (fast classification)
         // ─────────────────────────────────────────────
-        const triagePrompt = `Classify this email into exactly ONE of these categories:
-DIRECT_REQUEST - The email directly asks the reader (or their team specifically) to do something.
-OPEN_TEAM_REQUEST - A request or question open to the team but not addressed to one person.
-FYI_UPDATE - An informational update, status report, or notification with no clear action needed.
-NEWSLETTER_SPAM - Marketing, newsletter, automated digest, or spam.
-PLEASANTRY - Social pleasantry, introduction, thank you, or small talk with no action.
+        const triagePrompt = `You are an expert triage assistant for a ${roles}.
+Classify this email into exactly ONE of these categories:
 
-Email Subject: ${emailData.subject}
-Email Sender: ${emailData.sender}
+DIRECT_REQUEST - The reader (or their team) must take action. Examples: follow up, provide data, answer a query, "next steps", or "suivi".
+OPEN_TEAM_REQUEST - A general request to the group that needs an owner.
+FYI_UPDATE - Informational ONLY (status reports, receipts, simple introductions).
+NEWSLETTER_SPAM - Automated notifications, sales pitches, or newsletters.
+PLEASANTRY - "Thank you", intro only, or closing a thread without new work.
+
+CONTEXT:
+- User Mentions: The user is explicitly mentioned in the text? ${userMentioned ? 'YES (High Priority)' : 'No'}
+- Trigger Keywords: ${keywords}
+
+Subject: ${emailData.subject}
+From: ${emailData.sender}
+Content Snippet:
 ---
-${cleanText.substring(0, 800)}
+${cleanText.substring(0, 1000)}
 ---
 
-Output ONLY the category word. Nothing else.`;
+Output ONLY the category name.`;
 
         console.log(`🔍 Pass 1 — Triaging email "${emailData.subject}" with ${triageModel}...`);
         const triageResponse = await ollama.generate({

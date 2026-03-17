@@ -8,18 +8,27 @@ No data leaves your machine. No cloud APIs. Just your IMAP inbox + a local LLM.
 
 ## How It Works
 
-Each incoming email goes through a **two-pass AI pipeline**:
+Each incoming email goes through a **three-pass AI pipeline**:
 
-1. **Pass 1 — Triage Router** *(fast model)*  
+1. **Pass 0 — Translator** *(fast model)*  
+   Detects the language. If not English, translates the content to English before storage. This ensures your dashboard remains searchable and consistent regardless of the sender's language.
+
+2. **Pass 1 — Triage Router** *(fast model)*  
    Classifies the email into one of:  
    `DIRECT_REQUEST` · `OPEN_TEAM_REQUEST` · `FYI_UPDATE` · `NEWSLETTER_SPAM` · `PLEASANTRY`  
-   FYI and non-actionable emails are stored but not further analysed.
+   Emails marked as `FYI_UPDATE` or lower are stored but not further analysed.
 
-2. **Pass 2 — Extractor** *(main model, only for actionable emails)*  
+3. **Pass 2 — Extractor** *(main model, only for actionable emails)*  
    Reads the full email and produces:
    - A **comprehensive summary**
    - **Specific action items** with urgency levels
-   - Urgency is automatically boosted if your name is directly mentioned
+   - Urgency is automatically boosted if your direct mention or specific keywords are found.
+
+---
+
+## Processing Priority
+
+The assistant always processes **newest emails first**. This ensures that today's urgent requests appear at the top of your dashboard immediately, even if it's still working through a backlog of older messages.
 
 ---
 
@@ -29,7 +38,7 @@ Each incoming email goes through a **two-pass AI pipeline**:
 |---|---|
 | **Node.js 18+** | [nodejs.org](https://nodejs.org) |
 | **Ollama** | [ollama.com](https://ollama.com) — run with `ollama serve` |
-| At least one pulled model | e.g. `ollama pull mistral-nemo` |
+| At least one pulled model | Recommended: `llama3.1:8b`, `mistral-nemo:latest` |
 | IMAP-enabled email account | Gmail, Fastmail, Outlook, etc. |
 
 ---
@@ -64,7 +73,7 @@ Then start the app (backend + frontend in one window):
 npm run dev:all
 ```
 
-Open your browser at: **http://localhost:5173**
+Open your browser at: **http://localhost:5174** (The backend runs on **3300**).
 
 ---
 
@@ -94,9 +103,9 @@ Go to **Settings** (gear icon) to configure the app before your first sync.
 | Setting | Description |
 |---|---|
 | **Your Names / Aliases** | Comma-separated (e.g. `Michael, Mike, michaelhi`). Any email mentioning one of these → task gets **High** urgency automatically |
-| **Main Model (Pass 2)** | The LLM used for deep extraction. Use a capable model (e.g. `mistral-nemo`, `llama3.1:8b`) |
-| **Triage Model (Pass 1)** | Optional fast model for classification only. Use a small model (e.g. `llama3.2:3b`) to save time. Defaults to Main Model |
-| **My Roles** | Comma or newline separated. Helps the AI understand your responsibilities (e.g. `Solutions Engineer, Solutions Architect`) |
+| **Main Model (Pass 2)** | Deep extraction. (e.g. `mistral-nemo:latest`, `llama3.1:8b`) |
+| **Triage Model (Pass 0 & 1)** | Fast classification and translation. (e.g. `llama3.2:latest`, `llama3.1:8b`) |
+| **My Roles** | Helps the AI understand your responsibilities. |
 | **Domain Keywords** | Technical context for the AI (e.g. `Web Unlocker, SERP API, proxies, CAPTCHA`). Not a filter — helps the AI weigh what's important |
 
 ### 🚫 Ignore Filters

@@ -30,3 +30,8 @@ client/dist/
 npm-debug.log*
 nodemon-debug.log*
 *.log
+
+# test scripts
+cleanup-db.js
+find_email.js
+test-search.js

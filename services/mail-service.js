@@ -139,7 +139,7 @@ async function syncEmails(io, limit = 5, options = {}) {
             return acc;
         }, {});
 
-        // Get total messages to calculate range
+        // Get total messages and calculate recent range
         const mailbox = await client.status('INBOX', { messages: true });
         const totalMessages = mailbox.messages;
         
@@ -148,56 +148,73 @@ async function syncEmails(io, limit = 5, options = {}) {
             return 0;
         }
 
-        const startSeq = Math.max(1, totalMessages - (limit * 2) + 1); // Fetch more than limit to account for duplicates/ignores
+        const startSeq = Math.max(1, totalMessages - 500 + 1);
+
+        console.log(`📥 Fetching headers for sequences ${startSeq}:* to apply filters...`);
+
+        // Phase 1: Fetch only headers (envelope) to filter locally without downloading full bodies
+        const candidateUids = [];
+        let ignoredCount = 0;
         
-        console.log(`📥 Fetching messages from sequence ${startSeq} to ${totalMessages}...`);
-        
-        const messages = [];
-        for await (const message of client.fetch(`${startSeq}:*`, { uid: true, source: true, flags: true })) {
-            messages.push(message);
+        for await (const msg of client.fetch(`${startSeq}:*`, { uid: true, envelope: true })) {
+            const sender = msg.envelope?.from?.[0]?.address || msg.envelope?.from?.[0]?.name || 'Unknown';
+            const subject = msg.envelope?.subject || 'No Subject';
+            const date = msg.envelope?.date;
+
+            // Apply age filter (only for IDLE-triggered syncs)
+            if (cutoffDate && date && new Date(date) < cutoffDate) {
+                continue;
+            }
+
+            // Apply Ignore Filters locally
+            const shouldIgnoreSender = filters.ignore_senders.some(s => sender.toLowerCase().includes(s.toLowerCase()));
+            const shouldIgnoreSubject = filters.ignore_subjects.some(s => subject.toLowerCase().includes(s.toLowerCase()));
+
+            if (shouldIgnoreSender || shouldIgnoreSubject) {
+                ignoredCount++;
+                
+                // Save stub to DB so we don't process it again
+                db.prepare(`
+                    INSERT INTO emails (message_id, sender, subject, body_text, received_at, summary, is_actionable)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO NOTHING
+                `).run(msg.uid.toString(), sender, subject, '', (date || new Date()).toISOString(), 'Ignored by filter', 0);
+                
+                continue;
+            }
+
+            candidateUids.push(msg.uid);
         }
 
-        // Just take the latest 'limit' to process
-        const recent = messages.slice(-limit);
-        console.log(`📥 Processing ${recent.length} recent messages...`);
+        if (ignoredCount > 0) io.emit('inbox_updated');
+
+        if (candidateUids.length === 0) {
+            console.log('📬 No messages passed the ignore filters.');
+            return 0;
+        }
+
+        // Take only the latest 'limit' UIDs
+        const recentUids = candidateUids.slice(-limit).reverse();
+        console.log(`📥 Downloading full bodies for ${recentUids.length} messages...`);
+
+        // Phase 2: Fetch full bodies only for the filtered list
+        const messages = [];
+        for await (const msg of client.fetch(recentUids, { uid: true, source: true }, { uid: true })) {
+            messages.push(msg);
+        }
 
         let processedCount = 0;
-        let ignoredCount = 0;
-        for (const msg of recent) {
+        for (const uid of recentUids) {
+            const msg = messages.find(m => m.uid === uid);
+            if (!msg) continue;
+
             // Check if already processed
-            const existing = db.prepare('SELECT id FROM emails WHERE message_id = ?').get(msg.uid.toString());
+            const existing = db.prepare('SELECT id FROM emails WHERE message_id = ? AND summary != ?').get(msg.uid.toString(), 'Ignored by filter');
             if (existing) continue;
 
             const parsed = await simpleParser(msg.source);
             const sender = parsed.from?.text || 'Unknown';
             const subject = parsed.subject || 'No Subject';
-
-            // Apply age filter (only for IDLE-triggered syncs)
-            if (cutoffDate && parsed.date && new Date(parsed.date) < cutoffDate) {
-                console.log(`⏭️ Skipping old email (${parsed.date?.toLocaleDateString()}): "${subject}"`);
-                continue;
-            }
-
-            // Apply Ignore Filters
-            const shouldIgnoreSender = filters.ignore_senders.some(s => sender.toLowerCase().includes(s.toLowerCase()));
-            const shouldIgnoreSubject = filters.ignore_subjects.some(s => subject.toLowerCase().includes(s.toLowerCase()));
-
-            if (shouldIgnoreSender || shouldIgnoreSubject) {
-                console.log(`🚫 Ignoring email: "${subject}" from ${sender}`);
-                ignoredCount++;
-                // Still mark as "processed" in DB so we don't check it again? 
-                // Actually, let's just skip it. If it's skipped, 'existing' check won't catch it next time.
-                // Better to save it with a special flag or just save it and skip AI.
-                // Let's just save it to the DB but mark as not actionable and skip AI pipeline.
-                
-                db.prepare(`
-                    INSERT INTO emails (message_id, sender, subject, body_text, received_at, summary, is_actionable)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                `).run(msg.uid.toString(), sender, subject, '', (parsed.date || new Date()).toISOString(), 'Ignored by filter', 0);
-                
-                io.emit('inbox_updated');
-                continue;
-            }
 
             const emailData = {
                 message_id: msg.uid.toString(),
